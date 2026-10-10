@@ -129,7 +129,10 @@ describe('buildPassJson', () => {
       label: `L${i}`,
       value: `V${i}`,
     }))
-    expect(storeCardOf(buildPassJson(design({ backFields }), ctx)).backFields).toHaveLength(20)
+    const emitted = storeCardOf(buildPassJson(design({ backFields }), ctx)).backFields
+    // 20 eigene plus die Datenschutzinformation zur Karte, die jeder Pass traegt.
+    expect(emitted.filter((f) => f.key.startsWith('f'))).toHaveLength(20)
+    expect(emitted.map((f) => f.key).at(-1)).toBe('card-privacy')
   })
 
   it('sets sharingProhibited only when sharing is off', () => {
@@ -175,12 +178,14 @@ describe('google loyalty mapping', () => {
   it('maps the stamp counter to loyaltyPoints', () => {
     const obj = buildLoyaltyObject(design({ stampLabel: 'Kaffee' }), gctx)
     expect(obj.loyaltyPoints.label).toBe('Kaffee')
-    expect(obj.loyaltyPoints.balance.int).toBe(6)
+    // Stand *und* Ziel: Google zeigt sonst nur die Zahl, und der Kunde weiss nicht,
+    // wie viele er noch braucht. Apple hat das Ziel in der Kopfzeile.
+    expect(obj.loyaltyPoints.balance.string).toBe('6/10')
   })
 
   it('clamps loyaltyPoints to the goal', () => {
     const obj = buildLoyaltyObject(design({ stampGoal: 5 }), { ...gctx, currentStamps: 42 })
-    expect(obj.loyaltyPoints.balance.int).toBe(5)
+    expect(obj.loyaltyPoints.balance.string).toBe('5/5')
   })
 
   it('maps barcode formats to Google names', () => {
@@ -363,5 +368,77 @@ describe('the message field', () => {
       const pass = buildPassJson(design(), { ...ctx, message })
       expect(pass.storeCard?.backFields.some((f) => f.key === 'message')).toBe(false)
     }
+  })
+})
+
+/**
+ * Der Widerruf auf der Rückseite.
+ *
+ * Er wird automatisch gesetzt, nicht im Designer eingerichtet — ein Widerruf, den erst
+ * jemand einbauen muss, fehlt genau dort, wo er gebraucht wird. Und er erscheint nur auf
+ * Karten mit Einwilligung: sonst böte man an, etwas abzubestellen, das gar nicht läuft.
+ */
+describe('Datenschutzinformation auf der Kartenrückseite', () => {
+  const findField = (p: PassJson, key: string) =>
+    storeCardOf(p).backFields.find((f) => f.key === key)
+
+  it('steht auf jedem Pass, auch ohne Einwilligung', () => {
+    const field = findField(buildPassJson(design(), ctx), 'card-privacy')
+
+    expect(field).toBeDefined()
+    // Haengt an der Seriennummer, nicht am Ausgabe-Code: den hat der Kunde nie gesehen.
+    expect(field!.value).toBe('https://stampie.de/s/SN-123/datenschutz')
+    expect(field!.attributedValue).toContain('Was diese Karte speichert')
+  })
+
+  it('ist etwas anderes als der Datenschutz-Link des Betriebs', () => {
+    const eigene: BackField[] = [
+      { id: 'datenschutz', type: 'url', label: 'Datenschutz', value: 'https://salon.de/ds' },
+    ]
+    const p = buildPassJson(design({ backFields: eigene }), ctx)
+
+    // Beide stehen da: die Erklaerung des Betriebs deckt sein Geschaeft ab, diese Seite
+    // deckt ab, was die Karte speichert.
+    expect(findField(p, 'datenschutz')!.value).toBe('https://salon.de/ds')
+    expect(findField(p, 'card-privacy')!.value).toBe('https://stampie.de/s/SN-123/datenschutz')
+  })
+})
+
+describe('Widerruf auf der Kartenrückseite', () => {
+  const backOf = (p: PassJson) => storeCardOf(p).backFields
+  const optOut = (p: PassJson) => backOf(p).find((f) => f.key === 'marketing-opt-out')
+
+  it('fehlt ohne Einwilligung', () => {
+    expect(optOut(buildPassJson(design(), ctx))).toBeUndefined()
+    expect(optOut(buildPassJson(design(), { ...ctx, marketingConsent: false }))).toBeUndefined()
+  })
+
+  it('steht mit Einwilligung auf der Rückseite, als anklickbarer Link', () => {
+    const field = optOut(buildPassJson(design(), { ...ctx, marketingConsent: true }))
+
+    expect(field).toBeDefined()
+    expect(field!.attributedValue).toBe(
+      '<a href="https://stampie.de/s/SN-123">Keine Nachrichten mehr erhalten</a>',
+    )
+    // Klartext daneben, für alles was `attributedValue` nicht darstellt.
+    expect(field!.value).toBe('https://stampie.de/s/SN-123')
+  })
+
+  it('zeigt auf dieselbe Adresse wie der Strichcode', () => {
+    const p = buildPassJson(design(), { ...ctx, marketingConsent: true })
+    expect(optOut(p)!.value).toBe(p.barcode.message)
+  })
+
+  it('verdrängt die eigenen Felder des Betriebs nicht, sondern hängt sich an', () => {
+    const eigene: BackField[] = [
+      { id: 'impressum', type: 'url', label: 'Impressum', value: 'https://x.de/i' },
+    ]
+    const p = buildPassJson(design({ backFields: eigene }), { ...ctx, marketingConsent: true })
+
+    expect(backOf(p).map((f) => f.key)).toEqual([
+      'impressum',
+      'card-privacy',
+      'marketing-opt-out',
+    ])
   })
 })

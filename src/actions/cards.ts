@@ -3,13 +3,15 @@
 import { z } from 'zod'
 import { revalidatePath } from 'next/cache'
 import { assertCardAccess, isAdminSession, requireSession } from '@/lib/auth/session'
+import { assertPassword } from '@/lib/auth/reauth'
 import { fail, fromZodError, guarded, ok, type ActionResult } from '@/lib/action-result'
 import { prisma } from '@/lib/db'
 import { accessibleOrgIds, listCards, listCustomers, type CardSummary } from '@/lib/cards/card-service'
 import { designToRow } from '@/lib/cards/repository'
 import { DEFAULT_CARD_DESIGN } from '@/lib/cards/defaults'
 import { getTemplate, templateAsDesign } from '@/lib/cards/templates'
-import { cardKindSchema } from '@/lib/cards/schema'
+import { CREATABLE_CARD_KINDS } from '@/lib/cards/kind'
+import { deactivateBusinessCard } from '@/lib/business-cards/wallet-sync'
 
 /**
  * Card lifecycle: list, create, assign, delete.
@@ -25,7 +27,7 @@ const createInputSchema = z.object({
    * Fixed here for good: the wallet pass type follows from it and is baked into every pass
    * handed out afterwards, so there is deliberately no action to change it later.
    */
-  kind: cardKindSchema.default('STAMP'),
+  kind: z.enum(CREATABLE_CARD_KINDS).default('STAMP'),
   orgId: z.string().cuid().nullable().default(null),
   /** Optional industry preset, so a new card is not born blank. */
   templateId: z.string().max(40).nullable().default(null),
@@ -159,14 +161,32 @@ export async function renameCardAction(cardId: string, name: string): Promise<Ac
  * Versionen, Bilder, Nachrichten, Testkarten-Token, alle ausgegebenen Pässe samt
  * Wallet-Registrierungen und die gesamte Stempel-Historie. Pässe, die Kunden im Wallet
  * haben, aktualisieren sich danach nicht mehr — sie frieren auf ihrem letzten Stand ein.
- * Deshalb fragt die Oberfläche vorher nach und nennt die Zahl der Karten im Umlauf.
+ * Deshalb fragt die Oberfläche vorher nach und nennt die Zahl der Karten im Umlauf, und
+ * deshalb verlangt die Aktion zusätzlich das Passwort des Betreibers (`lib/auth/reauth`):
+ * eine offene Sitzung allein darf nicht reichen, um fremde Kundenhistorie zu vernichten.
  */
-export async function deleteCardAction(cardId: string): Promise<ActionResult<null>> {
+export async function deleteCardAction(
+  cardId: string,
+  password: string,
+): Promise<ActionResult<null>> {
   return guarded(async () => {
     const parsed = z.object({ cardId: z.string().cuid() }).safeParse({ cardId })
     if (!parsed.success) return fromZodError(parsed.error)
 
     await assertCardAccess(parsed.data.cardId)
+    // After the tenancy check, so a wrong password never doubles as a way to probe which
+    // card ids exist.
+    await assertPassword(password, 'card-delete')
+
+    // Eine Visitenkarte nimmt ihre Google-Pässe vorher aus dem Verkehr; sonst stünden dort
+    // weiter gültig wirkende Kontaktdaten. Scheitert das, wird trotzdem gelöscht.
+    try {
+      await deactivateBusinessCard(parsed.data.cardId)
+    } catch (error) {
+      // eslint-disable-next-line no-console
+      console.error('[card-delete] business card deactivation failed', error)
+    }
+
     await prisma.card.delete({ where: { id: parsed.data.cardId } })
 
     revalidatePath('/dashboard/karten')

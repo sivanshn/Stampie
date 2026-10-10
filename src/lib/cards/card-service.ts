@@ -1,8 +1,10 @@
 import 'server-only'
+import type { CardKind as StoredCardKind } from '@prisma/client'
 import { prisma } from '@/lib/db'
 import { isAdminSession } from '@/lib/auth/session'
 import { newFieldId } from './defaults'
 import { geoLocationSchema, type CardKind, type GeoLocation } from './schema'
+import { assertLoyaltyKind } from './kind'
 
 /**
  * Reads around the `Card` aggregate.
@@ -15,6 +17,10 @@ import { geoLocationSchema, type CardKind, type GeoLocation } from './schema'
 export interface CardSummary {
   id: string
   name: string
+  /** Die Übersicht zeichnet Visitenkarten anders: keine Stempel, kein Stempeln. */
+  kind: StoredCardKind
+  /** Nur bei Visitenkarten: wie viele Personen darunter stehen. */
+  contactCount: number
   orgId: string | null
   orgName: string | null
   createdAt: string
@@ -44,6 +50,7 @@ export interface CardSummary {
     stampIcon: string
     emptyStampStyle: string
     stampIconAssetId: string | null
+    stampIconExtraAssetIds: string[]
     heroAssetId: string | null
   } | null
 }
@@ -55,7 +62,9 @@ export interface CardSummary {
  */
 export async function cardKind(cardId: string): Promise<CardKind> {
   const card = await prisma.card.findFirst({ where: { id: cardId }, select: { kind: true } })
-  return card?.kind ?? 'STAMP'
+  // Eine Visitenkarte hat hier nichts verloren: Veröffentlichen und Google-Klassen dieser
+  // Wege kennen nur Stempelkarte und Gutschein.
+  return assertLoyaltyKind(card?.kind ?? 'STAMP')
 }
 
 /** The name shown as the pass issuer. Falls back sensibly for unassigned cards. */
@@ -81,6 +90,8 @@ export async function listCards(options: ListCardsOptions): Promise<CardSummary[
     select: {
       id: true,
       name: true,
+      kind: true,
+      _count: { select: { contacts: { where: { deletedAt: null } } } },
       orgId: true,
       createdAt: true,
       org: { select: { name: true, latitude: true, longitude: true } },
@@ -98,6 +109,7 @@ export async function listCards(options: ListCardsOptions): Promise<CardSummary[
           stampIcon: true,
           emptyStampStyle: true,
           stampIconAssetId: true,
+          stampIconExtraAssetIds: true,
           heroAssetId: true,
         },
       },
@@ -129,6 +141,8 @@ export async function listCards(options: ListCardsOptions): Promise<CardSummary[
     return {
       id: row.id,
       name: row.name,
+      kind: row.kind,
+      contactCount: row._count.contacts,
       orgId: row.orgId,
       orgName: row.org?.name ?? null,
       createdAt: row.createdAt.toISOString(),
@@ -153,6 +167,7 @@ export async function listCards(options: ListCardsOptions): Promise<CardSummary[
             stampIcon: source.stampIcon,
             emptyStampStyle: source.emptyStampStyle,
             stampIconAssetId: source.stampIconAssetId,
+            stampIconExtraAssetIds: source.stampIconExtraAssetIds,
             heroAssetId: source.heroAssetId,
           }
         : null,

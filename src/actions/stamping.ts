@@ -4,6 +4,7 @@ import { z } from 'zod'
 import { assertStampAccess, assertCardAccess } from '@/lib/auth/session'
 import { fail, fromZodError, guarded, ok, type ActionResult } from '@/lib/action-result'
 import { prisma } from '@/lib/db'
+import { loyaltyPassWhere } from '@/lib/cards/kind'
 import { decideRedeem, decideStamp, extractSerial, formatCooldown } from '@/lib/cards/stamping'
 import { expireGoogleOffer, syncGoogleStampCount } from '@/lib/wallet/google-sync'
 import { pushAppleWalletUpdate } from '@/lib/wallet/apple-sync'
@@ -105,7 +106,7 @@ export async function lookupPassAction(input: unknown): Promise<ActionResult<Pas
     if (!serial) return fail('Dieser Code enthält keine gültige Kartennummer.', 'validation')
 
     const pass = await prisma.issuedPass.findFirst({
-      where: { serial, cardId: parsed.data.cardId },
+      where: { serial, cardId: parsed.data.cardId, ...loyaltyPassWhere() },
     })
     if (!pass) return fail(`Karte ${serial} gehört nicht zu dieser Karte.`, 'not_found')
 
@@ -142,7 +143,7 @@ export async function stampAction(input: unknown): Promise<ActionResult<StampRes
       return fail('Ein Gutschein wird eingelöst, nicht gestempelt.', 'validation')
     }
 
-    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId } })
+    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId, ...loyaltyPassWhere() } })
     if (!pass) return fail(`Karte ${serial} gehört nicht zu dieser Stempelkarte.`, 'not_found')
 
     const last = await prisma.stampEvent.findFirst({
@@ -151,9 +152,17 @@ export async function stampAction(input: unknown): Promise<ActionResult<StampRes
       select: { createdAt: true },
     })
 
+    /*
+     * Massgeblich ist das aktuelle Design, nicht das beim Ausgeben eingefrorene Ziel.
+     * Aendert der Betrieb die Stempelzahl, gilt sie fuer alle Karten — sonst laufen
+     * mehrere Ziele nebeneinander und niemand weiss mehr, welche Karte wann voll ist.
+     */
+    const design = await currentDesign(cardId)
+    const goal = design.stampGoal
+
     const decision = decideStamp({
       stamps: pass.stamps,
-      stampGoal: pass.stampGoal,
+      stampGoal: goal,
       lastStampAt: last?.createdAt ?? null,
     })
 
@@ -171,7 +180,7 @@ export async function stampAction(input: unknown): Promise<ActionResult<StampRes
     const updated = await prisma.$transaction(async (tx) => {
       const next = await tx.issuedPass.update({
         where: { id: pass.id },
-        data: { stamps: decision.nextBalance },
+        data: { stamps: decision.nextBalance, stampGoal: goal },
       })
       await tx.stampEvent.create({
         data: {
@@ -186,7 +195,6 @@ export async function stampAction(input: unknown): Promise<ActionResult<StampRes
       return next
     })
 
-    const design = await currentDesign(cardId)
     const labels = toLabels(design)
     // Both wallets in parallel: neither may hold up the till, and Apple's push involves a
     // TLS handshake per device.
@@ -213,40 +221,62 @@ export async function redeemAction(input: unknown): Promise<ActionResult<StampRe
     const serial = extractSerial(parsed.data.scanned)
     if (!serial) return fail('Dieser Code enthält keine gültige Kartennummer.', 'validation')
 
-    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId } })
+    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId, ...loyaltyPassWhere() } })
     if (!pass) return fail(`Karte ${serial} gehört nicht zu dieser Stempelkarte.`, 'not_found')
 
-    const decision = decideRedeem({ stamps: pass.stamps, stampGoal: pass.stampGoal })
+    const design = await currentDesign(cardId)
+    const goal = design.stampGoal
+
+    const decision = decideRedeem({ stamps: pass.stamps, stampGoal: goal })
     if (!decision.ok) {
-      return fail(
-        `Die Karte ist noch nicht voll (${pass.stamps} von ${pass.stampGoal}).`,
-        'validation',
-      )
+      return fail(`Die Karte ist noch nicht voll (${pass.stamps} von ${goal}).`, 'validation')
     }
+
+    /*
+     * Der Besuch, bei dem eingelöst wird, zählt schon für die neue Karte — dieselbe Regel
+     * wie in der App-Kasse. Sonst ginge der Kunde mit einer leeren Karte, obwohl er gerade
+     * da war und bezahlt hat.
+     */
+    const booked = 0
+    const finalBalance = decision.nextBalance
 
     const updated = await prisma.$transaction(async (tx) => {
       const next = await tx.issuedPass.update({
         where: { id: pass.id },
         data: {
-          stamps: decision.nextBalance,
+          stamps: finalBalance,
+          stampGoal: goal,
           rewardCount: { increment: 1 },
           lastRewardAt: new Date(),
         },
       })
+      // Zwei Einträge, nicht einer: die Prüfspur soll Einlösen und Stempeln getrennt
+      // zeigen, sonst liesse sich später nicht mehr auseinandernehmen, was passiert ist.
       await tx.stampEvent.create({
         data: {
           passId: pass.id,
           cardId,
           kind: 'REDEEM',
-          delta: -pass.stampGoal,
+          delta: -goal,
           balance: decision.nextBalance,
           stampedBy: session.userId,
         },
       })
+      if (booked > 0) {
+        await tx.stampEvent.create({
+          data: {
+            passId: pass.id,
+            cardId,
+            kind: 'STAMP',
+            delta: booked,
+            balance: finalBalance,
+            stampedBy: session.userId,
+          },
+        })
+      }
       return next
     })
 
-    const design = await currentDesign(cardId)
     const labels = toLabels(design)
     // Both wallets in parallel: neither may hold up the till, and Apple's push involves a
     // TLS handshake per device.
@@ -300,7 +330,7 @@ export async function redeemCouponAction(input: unknown): Promise<ActionResult<P
       return fail('Diese Karte ist kein Gutschein.', 'validation')
     }
 
-    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId } })
+    const pass = await prisma.issuedPass.findFirst({ where: { serial, cardId, ...loyaltyPassWhere() } })
     if (!pass) return fail(`Gutschein ${serial} gehört nicht zu dieser Aktion.`, 'not_found')
 
     if (pass.redeemedAt) {

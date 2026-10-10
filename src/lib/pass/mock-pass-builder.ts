@@ -55,6 +55,7 @@ export class MockPassBuilder implements PassBuilder {
       barcodeMessage: this.barcodeMessage(serial),
       kind: design.kind,
       message: design.message ?? null,
+      marketingConsent: design.marketingConsent ?? false,
       webService: authenticationToken
         ? { url: applePassKitBaseUrl(), authenticationToken }
         : null,
@@ -70,6 +71,7 @@ export class MockPassBuilder implements PassBuilder {
       // Regenerated for this exact stamp count — the whole reason the renderer is server-side.
       const strip = await renderStripImageSet(design, design.currentStamps, {
         customIconPng: design.assets.stampIcon,
+      extraIconPngs: design.assets.extraStampIcons,
         backgroundPng: design.assets.hero,
       })
       files.push(
@@ -143,6 +145,7 @@ export class MockPassBuilder implements PassBuilder {
   async buildHeroImage(design: CardDesign): Promise<Buffer> {
     return renderHeroImage(design, design.currentStamps, {
       customIconPng: design.assets.stampIcon,
+      extraIconPngs: design.assets.extraStampIcons,
       backgroundPng: design.assets.hero,
     })
   }

@@ -38,6 +38,8 @@ const resolved = {
     postalCode: null,
     city: null,
     phone: null,
+    email: null,
+    imprintUrl: null,
     website: null,
     openingHours: [],
   },

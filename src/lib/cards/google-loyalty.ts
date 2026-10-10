@@ -69,7 +69,14 @@ export interface LoyaltyObject {
   accountName?: string
   loyaltyPoints: {
     label: string
-    balance: { int: number }
+    /*
+     * Als Text, nicht als Zahl.
+     *
+     * Google zeigt bei `int` nur den Stand: "Schnitte 1". Wie viele der Kunde braucht,
+     * stand damit nirgends auf der Karte — Apple hat das Ziel in der Kopfzeile, Google
+     * hatte es gar nicht. Mit "1/7" lesen beide Wallets dasselbe.
+     */
+    balance: { string: string }
   }
   barcode: {
     type: 'QR_CODE' | 'CODE_128' | 'PDF_417' | 'AZTEC'
@@ -98,6 +105,8 @@ export interface BuildGoogleContext {
   serial: string
   currentStamps: number
   barcodeMessage: string
+  /** Siehe `marketingConsent` im Apple-Pass: derselbe Link, dieselbe Bedingung. */
+  marketingConsent?: boolean
   logoUrl?: string | null
   /**
    * The rendered stamp row at 3:1 — NOT the uploaded background image. An uploaded
@@ -176,13 +185,30 @@ export function buildLoyaltyObject(design: CardDesignInput, ctx: BuildGoogleCont
     accountId: ctx.serial,
     loyaltyPoints: {
       label: design.stampLabel,
-      balance: { int: stamps },
+      balance: { string: stamps + '/' + design.stampGoal },
     },
     barcode: {
       type: BARCODE_MAP[design.barcodeFormat],
       value: ctx.barcodeMessage,
       alternateText: ctx.serial,
     },
+  }
+
+  // Am Objekt statt an der Klasse: die Klasse gilt für alle Karten dieses Betriebs, der
+  // Widerruf aber nur für die, die eingewilligt haben. Google verlinkt URLs im Text selbst.
+  obj.textModulesData = [
+    {
+      id: 'card-privacy',
+      header: 'Datenschutz zur Karte',
+      body: `Was diese Karte speichert: ${ctx.barcodeMessage}/datenschutz`,
+    },
+  ]
+  if (ctx.marketingConsent) {
+    obj.textModulesData.push({
+      id: 'marketing-opt-out',
+      header: 'Nachrichten',
+      body: `Keine Nachrichten mehr erhalten: ${ctx.barcodeMessage}`,
+    })
   }
 
   if (ctx.customerName && design.googleAccountNameEnabled) obj.accountName = ctx.customerName

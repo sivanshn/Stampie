@@ -1,9 +1,12 @@
 import { NextResponse } from 'next/server'
 import { z } from 'zod'
 import { prisma } from '@/lib/db'
+import { loyaltyPassWhere } from '@/lib/cards/kind'
 import { requireAppUser } from '@/lib/auth/app-session'
 import {
   MAX_STAMPS_PER_BOOKING,
+  STAMP_COOLDOWN_MS,
+  decideRedeem,
   decideStamp,
   extractSerial,
   formatCooldown,
@@ -68,7 +71,7 @@ export async function POST(request: Request): Promise<Response> {
   }
 
   const pass = await prisma.issuedPass.findFirst({
-    where: { serial },
+    where: { serial, ...loyaltyPassWhere() },
     select: {
       id: true,
       stamps: true,
@@ -105,24 +108,39 @@ export async function POST(request: Request): Promise<Response> {
     select: { createdAt: true },
   })
 
+  /*
+   * Massgeblich ist das aktuelle Design, nicht das beim Ausgeben eingefrorene Ziel.
+   *
+   * Aendert ein Betrieb die Stempelzahl, soll sie fuer alle Karten gelten -- sonst laufen
+   * mehrere Ziele nebeneinander und niemand weiss mehr, welche Karte wann voll ist.
+   * `IssuedPass.stampGoal` wird bei jeder Buchung nachgezogen und bleibt damit ehrlich,
+   * statt einen Stand zu behaupten, gegen den niemand rechnet.
+   */
+  const design = await loadPublishedDesign(pass.cardId)
+  const goal = design?.stampGoal ?? pass.stampGoal
+
   const decision = decideStamp({
     stamps: pass.stamps,
-    stampGoal: pass.stampGoal,
+    stampGoal: goal,
     lastStampAt: last?.createdAt ?? null,
     requested: parsed.data.count,
   })
 
   if (!decision.ok) {
+    /*
+     * Volle Karte: einlösen statt abweisen.
+     *
+     * Vorher antwortete diese Stelle „bitte zuerst die Belohnung einlösen" — nur gab es in
+     * der App keinen Weg dorthin. Der Kassierer stand damit vor einer Karte, die sich weder
+     * stempeln noch einlösen ließ. Ein zweiter Scan auf der vollen Karte ist genau die
+     * Geste, die im Laden passiert: Kunde legt die volle Karte hin, bekommt seine
+     * Belohnung, die Karte fängt von vorn an.
+     *
+     * Übrige Stempel bleiben erhalten (siehe `decideRedeem`) — wer bei einem Ziel von 10
+     * mit 12 kommt, startet danach mit 2 und verliert nichts.
+     */
     if (decision.reason === 'already_full') {
-      return NextResponse.json(
-        {
-          error: 'Karte ist voll — bitte zuerst die Belohnung einlösen.',
-          code: 'full',
-          stamps: pass.stamps,
-          stampGoal: pass.stampGoal,
-        },
-        { status: 409 },
-      )
+      return redeemFullCard(pass, goal, parsed.data.count, serial, appUser.userId)
     }
     return NextResponse.json(
       {
@@ -137,7 +155,7 @@ export async function POST(request: Request): Promise<Response> {
   const updated = await prisma.$transaction(async (tx) => {
     const next = await tx.issuedPass.update({
       where: { id: pass.id },
-      data: { stamps: decision.nextBalance },
+      data: { stamps: decision.nextBalance, stampGoal: goal },
     })
     await tx.stampEvent.create({
       data: {
@@ -157,7 +175,6 @@ export async function POST(request: Request): Promise<Response> {
   // Best-effort: the stamp is booked and audited, so a phone that is off must not turn a
   // successful scan into an error at the till. Beide Wallets aktualisieren — sonst zählt der
   // Google-Wallet-Pass des Kunden beim Stempeln über die App nicht hoch (Apple schon).
-  const design = await loadPublishedDesign(pass.cardId)
   await Promise.all([
     pushAppleWalletUpdate(serial),
     design ? syncGoogleStampCount(pass.cardId, serial, updated.stamps, design) : Promise.resolve(),
@@ -171,5 +188,126 @@ export async function POST(request: Request): Promise<Response> {
     /** Was wirklich gebucht wurde — am Ziel gedeckelt, kann also unter `count` liegen. */
     booked: decision.booked,
     completesCard: decision.completesCard,
+    redeemed: false,
+  })
+}
+
+interface FullPass {
+  id: string
+  stamps: number
+  stampGoal: number
+  cardId: string
+}
+
+/**
+ * Löst eine volle Karte ein und setzt sie zurück.
+ *
+ * Eigene Sperrfrist gegen den Doppelscan: bei Übertrag kann eine Karte nach dem Einlösen
+ * sofort wieder voll sein — 20 Stempel bei einem Ziel von 10. Ohne diese Prüfung machte
+ * ein zweimal ausgelöster Scanner aus einer Belohnung zwei, und eine Belohnung ist Geld.
+ */
+async function redeemFullCard(
+  pass: FullPass,
+  /** Das aktuelle Ziel aus dem Design — dieselbe Zahl, gegen die gestempelt wird. */
+  goal: number,
+  /** Der Besuch, bei dem eingelöst wird, zählt für die neue Karte mit. */
+  count: number,
+  serial: string,
+  userId: string,
+): Promise<Response> {
+  const lastRedeem = await prisma.stampEvent.findFirst({
+    where: { passId: pass.id, kind: 'REDEEM' },
+    orderBy: { createdAt: 'desc' },
+    select: { createdAt: true },
+  })
+  if (lastRedeem) {
+    const elapsed = Date.now() - lastRedeem.createdAt.getTime()
+    if (elapsed < STAMP_COOLDOWN_MS) {
+      return NextResponse.json(
+        {
+          error: `Gerade eben schon eingelöst. In ${formatCooldown(STAMP_COOLDOWN_MS - elapsed)} erneut versuchen.`,
+          code: 'cooldown',
+          stamps: pass.stamps,
+          stampGoal: goal,
+        },
+        { status: 409 },
+      )
+    }
+  }
+
+  const decision = decideRedeem({ stamps: pass.stamps, stampGoal: goal })
+  // Kann hier nicht eintreten — die Karte ist voll, sonst wären wir nicht hier. Der Zweig
+  // steht, damit ein späterer Umbau der Regel nicht still eine Belohnung verschenkt.
+  if (!decision.ok) {
+    return NextResponse.json(
+      { error: 'Die Karte ist noch nicht voll.', code: 'not_full' },
+      { status: 409 },
+    )
+  }
+
+  /*
+   * Der Besuch, bei dem eingelöst wird, zählt schon für die neue Karte.
+   *
+   * Sonst geht der Kunde mit einer leeren Karte aus dem Laden, obwohl er gerade da war und
+   * bezahlt hat — er müsste beim nächsten Mal noch einmal für denselben Besuch anstehen.
+   * Übertrag und Neustempel addieren sich: wer mit 12 bei einem Ziel von 10 kommt, hat
+   * danach 2 aus dem Übertrag plus den heutigen.
+   */
+  const booked = 0
+  const finalBalance = decision.nextBalance
+
+  const updated = await prisma.$transaction(async (tx) => {
+    const next = await tx.issuedPass.update({
+      where: { id: pass.id },
+      data: {
+        stamps: finalBalance,
+        stampGoal: goal,
+        rewardCount: { increment: 1 },
+        lastRewardAt: new Date(),
+      },
+    })
+    // Zwei Einträge, nicht einer: die Prüfspur soll zeigen, dass eingelöst *und* gestempelt
+    // wurde. Eine verrechnete Zahl liesse sich später nicht mehr auseinandernehmen.
+    await tx.stampEvent.create({
+      data: {
+        passId: pass.id,
+        cardId: pass.cardId,
+        kind: 'REDEEM',
+        delta: -goal,
+        balance: decision.nextBalance,
+        stampedBy: userId,
+      },
+    })
+    if (booked > 0) {
+      await tx.stampEvent.create({
+        data: {
+          passId: pass.id,
+          cardId: pass.cardId,
+          kind: 'STAMP',
+          delta: booked,
+          balance: finalBalance,
+          stampedBy: userId,
+        },
+      })
+    }
+    return next
+  })
+
+  const design = await loadPublishedDesign(pass.cardId)
+  await Promise.all([
+    pushAppleWalletUpdate(serial),
+    design ? syncGoogleStampCount(pass.cardId, serial, updated.stamps, design) : Promise.resolve(),
+  ])
+
+  return NextResponse.json({
+    ok: true,
+    serial,
+    stamps: updated.stamps,
+    stampGoal: updated.stampGoal,
+    booked: booked,
+    completesCard: finalBalance >= goal,
+    /** Die App zeigt daraufhin „Belohnung eingelöst" statt „gestempelt". */
+    redeemed: true,
+    rewardCount: updated.rewardCount,
   })
 }

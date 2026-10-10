@@ -26,6 +26,8 @@ datasource db {
 /// so every self-created customer offered an empty "Filiale" dropdown and no way to fill
 /// it. The master data it held moved here.
 model Organization {
+  /// Ab wie vielen Monaten ohne Besuch ein Kunde in der Statistik als „eingeschlafen“ gilt.
+  inaktivNachMonaten Int @default(2)
   id   String @id @default(cuid())
   name String
 
@@ -116,6 +118,9 @@ model Membership {
 enum CardKind {
   STAMP
   COUPON
+  /// Digitale Visitenkarte (PLAN-VISITENKARTEN.md). Bewusst nicht in `CARD_KINDS` im Code:
+  /// Stempeln, Einlösen, `/k`-Ausgabe, Nachrichten und Erinnerungen kennen sie nicht.
+  BUSINESS_CARD
 }
 
 /// A stamp card programme. The unit the agency creates, hands to a customer and designs.
@@ -178,7 +183,11 @@ model Card {
   assets   Asset[]
 
   messages  CardMessage[]
-  reminders CardReminder[]
+  monthly   CardMonthlyMessage[]
+
+  /// Nur bei `BUSINESS_CARD`: Firmendaten und die Personen darunter.
+  businessCompany BusinessCardCompany?
+  contacts        BusinessContact[]
 
   @@index([orgId])
   @@index([nfcCode])
@@ -225,73 +234,52 @@ model CardMessage {
   createdAt DateTime @default(now())
   createdBy String
 
+  /// Gesetzt, wenn diese Zeile vom monatlichen Automatismus erzeugt wurde.
+  ///
+  /// Trennt „der Betrieb hat selbst geschrieben" von „der Monatslauf hat geschickt". Ohne
+  /// das würde der automatische Versand das Monatskontingent für die spontane Nachricht
+  /// aufbrauchen — der Betrieb käme nie mehr dazu, selbst etwas zu schicken.
+  monthlyMessageId String?
+
   /// Der Lauf sucht genau danach: fällig und noch nicht raus.
   @@index([sentAt, scheduledFor])
   @@index([cardId, createdAt])
 }
 
-/// Wiederkehrende Inaktivitäts-Erinnerung — pro Kunde, nicht an alle.
+/// Die monatliche Nachricht an alle Karteninhaber — einmal eingerichtet, läuft von selbst.
 ///
-/// Steht z. B. auf 20 Tage, geht die Nachricht *nur* an Kunden dieser Karte, die seit 20
-/// Tagen nicht mehr da waren (kein Stempel), und danach alle 20 Tage erneut, solange sie
-/// wegbleiben. Kommt ein Kunde wieder (neuer Stempel), startet sein Zähler von vorn.
-///
-/// „Zuletzt da" wird aus der Stempel-Historie (`StampEvent`) gelesen — der Stempel-Code
-/// selbst bleibt unangetastet. „Zuletzt erinnert" steht pro Kunde in `CardReminderDelivery`.
-/// Der Versand nutzt denselben Einzel-Pass-Weg wie die Gruppen-Nachrichten
-/// (`IssuedPass.activeMessage` + Push/Google an einzelne Pässe).
-///
-/// Wie *oft* geprüft wird, hängt daran, wie oft der Cron-Endpunkt aufgerufen wird.
-model CardReminder {
+/// Je Karte höchstens eine. „Jeden Monat zweimal" ist keine Einstellung, die ein Betrieb
+/// treffen können soll: eine Stempelkarte, die zu oft meldet, fliegt aus dem Wallet.
+model CardMonthlyMessage {
   id     String @id @default(cuid())
   cardId String
   card   Card   @relation(fields: [cardId], references: [id], onDelete: Cascade)
 
-  /// Nur Google zeigt eine Überschrift; bei Apple ist der Text alles.
+  /// Nur Google zeigt eine Überschrift. Bei Apple ist der Text alles, was ankommt.
   headline String?
-  /// Apple kappt bei 150 Zeichen — dieselbe Grenze wie bei CardMessage.
   body     String
-  /// Inaktivitäts-Schwelle in **Minuten**: „so lange nicht da". Reale Werte (20 Tage =
-  /// 28800) wie Testwerte (5 Minuten, 1 Stunde = 60). Die App rechnet Minuten/Stunden/Tage um.
-  intervalMinutes Int
 
-  /// Aus lässt die Erinnerung liegen, ohne sie zu löschen.
+  /// Tag im Monat, an dem sie rausgeht.
+  ///
+  /// Höchstens 28, weil es nur diese Tage in jedem Monat gibt. Mit 31 wäre der Februar
+  /// eine stille Ausnahme, über die irgendwann jemand stolpert.
+  dayOfMonth Int @default(1)
+
   enabled Boolean @default(true)
 
-  /// Nur Buchhaltung: wann der Lauf sie zuletzt geprüft/verschickt hat und wie viele
-  /// Einzel-Sendungen insgesamt rausgingen. (`nextSendAt` bleibt aus Kompatibilität, wird
-  /// vom Pro-Kunde-Lauf aber nicht mehr als globale Fälligkeit gebraucht.)
+  /// Wann sie das nächste Mal fällig ist. Der Lauf sucht genau danach.
+  ///
+  /// Eine Uhrzeit steht hier bewusst nicht: Der Versandlauf wird von außen angestoßen und
+  /// trifft die Stunde nicht zuverlässig — eine Uhrzeit anzubieten wäre ein Versprechen,
+  /// das der Zeitplan nicht halten kann. Fällig ist der Tag, nicht die Minute.
   nextSendAt DateTime
   lastSentAt DateTime?
-  sentCount  Int       @default(0)
 
   createdAt DateTime @default(now())
   createdBy String
 
-  deliveries CardReminderDelivery[]
-
-  @@index([enabled])
+  @@index([enabled, nextSendAt])
   @@index([cardId])
-}
-
-/// Ein Versand einer Erinnerung an *einen* Kunden (Pass). Merkt sich, wann dieser Kunde
-/// zuletzt erinnert wurde, damit er nicht öfter als alle `intervalMinutes` angeschrieben
-/// wird — und damit ein neuer Besuch den Zähler sauber zurücksetzt.
-model CardReminderDelivery {
-  id         String       @id @default(cuid())
-  reminderId String
-  reminder   CardReminder @relation(fields: [reminderId], references: [id], onDelete: Cascade)
-  passId     String
-  pass       IssuedPass   @relation(fields: [passId], references: [id], onDelete: Cascade)
-
-  sentAt DateTime @default(now())
-  /// Wie oft dieser Kunde von dieser Erinnerung schon angeschrieben wurde — treibt die
-  /// unsichtbare Apple-Variation, damit iOS jede Runde eine Meldung zeigt.
-  count  Int      @default(1)
-
-  @@unique([reminderId, passId])
-  @@index([reminderId, sentAt])
-  @@index([passId])
 }
 
 // ---------------------------------------------------------------- assets
@@ -303,6 +291,8 @@ enum AssetKind {
   ICON
   HERO
   STAMP_ICON
+  /// Foto einer Person auf der Visitenkarte; wird `thumbnail.png` im Apple-Pass.
+  CONTACT_PHOTO
 }
 
 model Asset {
@@ -363,6 +353,9 @@ model CardDesign {
   stampGoal        Int     @default(10)
   stampIcon        String  @default("coffee")
   stampIconAssetId String?
+  /// Weitere eigene Stempelbilder (nur bei stampIcon = "custom"). Die Stempel wechseln
+  /// reihum: Feld 1 = stampIconAssetId, Feld 2 = erstes Bild hier, usw. Leer = wie bisher.
+  stampIconExtraAssetIds String[] @default([])
   emptyStampStyle  String  @default("outline")
   rewardText       String  @default("")
 
@@ -495,6 +488,19 @@ model IssuedPass {
   /// damit nicht eine alte Gruppennachricht die neue an alle überdeckt.
   activeMessage   String?
   activeMessageAt DateTime?
+
+  /// Einwilligung in Werbenachrichten, gesetzt beim Ausgeben der Karte.
+  /// Null heißt: keine. Nachrichten und Erinnerungen filtern darauf.
+  marketingConsentAt DateTime?
+  /// Wortlaut, dem zugestimmt wurde — Art. 7 Abs. 1 verlangt den Nachweis,
+  /// und der ist ohne die Fassung des Textes keiner.
+  marketingConsentText String?
+
+  /// Einwilligung in die Wiedererkennung dieses Geraets (§ 25 TDDDG).
+  /// Ohne sie wird `deviceKey` je Ausgabe neu gewuerfelt und niemand wiedererkannt.
+  recognitionConsentAt DateTime?
+  recognitionConsentText String?
+
   rewardCount  Int       @default(0)
 
   /// COUPON only: a coupon is single-use, so this is the hard latch against a second
@@ -521,9 +527,16 @@ model IssuedPass {
 
   events             StampEvent[]
   appleRegistrations AppleDeviceRegistration[]
-  reminderDeliveries CardReminderDelivery[]
+
+  /// Visitenkarte: Aussteller-Pass (OWNER, mit QR) oder Empfänger-Pass (HOLDER).
+  /// Alles andere ist HOLDER — der Default lässt bestehende Pässe unverändert.
+  role      PassRole         @default(HOLDER)
+  /// Visitenkarte: die Person, deren Kontaktdaten dieser Pass zeigt. Sonst null.
+  contactId String?
+  contact   BusinessContact? @relation(fields: [contactId], references: [id], onDelete: Cascade)
 
   @@index([cardId, isTest])
+  @@index([contactId])
   @@index([claimToken])
   @@index([cardId, deviceKey])
 }
@@ -591,4 +604,96 @@ model TestCardToken {
 
   @@index([expiresAt])
   @@index([cardId])
+}
+
+// ---------------------------------------------------------------- business cards
+
+/// Welche Seite einer Visitenkarte ein Pass ist.
+enum PassRole {
+  /// Default für alle Pässe: Stempelkarte, Gutschein, und der Empfänger einer Visitenkarte.
+  HOLDER
+  /// Der Pass der Person selbst — trägt den QR-Code, über den andere die Karte bekommen.
+  OWNER
+}
+
+/// Firmendaten einer Visitenkarte; gelten für alle Personen darunter. 1:1 zur Card.
+///
+/// Liegt nicht im CardDesign: das Design ist das Aussehen und wird versioniert
+/// veröffentlicht, das hier ist Inhalt, der sich ohne neue Version ändern soll.
+model BusinessCardCompany {
+  cardId     String   @id
+  card       Card     @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  company    String
+  website    String?
+  /// Zentrale Rufnummer; die Person kann eine eigene haben.
+  phone      String?
+  street     String?
+  postalCode String?
+  city       String?
+  updatedAt  DateTime @updatedAt
+}
+
+/// Eine Person auf einer Visitenkarte. Jede hat ihren eigenen Scan-Code.
+model BusinessContact {
+  id           String  @id @default(cuid())
+  cardId       String
+  card         Card    @relation(fields: [cardId], references: [id], onDelete: Cascade)
+  firstName    String
+  lastName     String
+  jobTitle     String?
+  phone        String?
+  mobile       String?
+  email        String?
+  /// Foto der Person, sobald es hochgeladen werden kann (Phase 5).
+  photoAssetId String?
+  /// Weitere Links, z. B. LinkedIn: `[{ label, url }]`.
+  links        Json    @default("[]")
+
+  /// Code hinter `/v/<scanCode>` und dem QR auf dem Aussteller-Pass.
+  ///
+  /// Indexiert statt `@unique`, aus demselben Grund wie `Card.nfcCode`: die Eindeutigkeit
+  /// kommt aus 16 Zufallsbytes, nicht aus einer Einschränkung, die `prisma db push` nur mit
+  /// `--accept-data-loss` anlegen würde.
+  scanCode        String
+  /// Einmal-Link, mit dem die Person ihren Aussteller-Pass holt. Null, wenn keiner offen ist.
+  ownerClaimToken String?
+
+  sortOrder Int      @default(0)
+  /// Gesetzt, wenn die Person im Dashboard gelöscht wurde. Die Zeile bleibt, damit ihre
+  /// Pässe in fremden Wallets noch einmal abgerufen werden können — als ungültig markiert.
+  /// Ein hartes Löschen hätte sie auf ihrem letzten Stand eingefroren, mit gültig wirkenden
+  /// Kontaktdaten.
+  deletedAt DateTime?
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  passes IssuedPass[]
+  events BusinessCardEvent[]
+
+  @@index([cardId])
+  @@index([scanCode])
+  @@index([ownerClaimToken])
+}
+
+enum BusinessCardEventKind {
+  /// Scan-Seite aufgerufen.
+  VIEWED
+  /// Empfänger-Pass ausgestellt.
+  WALLET_ADDED
+  /// vCard heruntergeladen.
+  CONTACT_SAVED
+}
+
+/// Statistik einer Visitenkarte. Eigene Tabelle, damit `StampEvent` und alles, was darauf
+/// zählt, von Visitenkarten nichts mitbekommt.
+model BusinessCardEvent {
+  id        String                @id @default(cuid())
+  contactId String
+  contact   BusinessContact       @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  kind      BusinessCardEventKind
+  /// apple | google | other
+  platform  String?
+  createdAt DateTime              @default(now())
+
+  @@index([contactId, kind])
 }

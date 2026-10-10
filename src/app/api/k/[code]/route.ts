@@ -2,6 +2,12 @@ import { NextResponse, type NextRequest } from 'next/server'
 import { getPassBuilder } from '@/lib/pass/mock-pass-builder'
 import { rateLimit } from '@/lib/rate-limit'
 import {
+  CONSENT_PARAM,
+  DEVICE_PARAM,
+  hasConsentParam,
+  isValidDeviceKey,
+} from '@/lib/privacy/consent'
+import {
   issuePassForDevice,
   newDeviceKey,
   resolveHandoutCode,
@@ -27,6 +33,9 @@ export async function GET(
 ): Promise<Response> {
   const { code } = await params
   const platform = request.nextUrl.searchParams.get('p')
+  // Die Einwilligung reist als Parameter mit, weil der Pass erst hier entsteht: vorher
+  // wird nichts gespeichert, auch kein angekreuztes Kästchen.
+  const marketingConsent = hasConsentParam(request.nextUrl.searchParams.get(CONSENT_PARAM))
 
   const resolved = await resolveHandoutCode(code)
   if (!resolved) {
@@ -36,10 +45,21 @@ export async function GET(
     )
   }
 
-  // Every tap mints its own card, so the key is per-pass rather than per-phone: it still
-  // distinguishes real handouts from test passes, it just never identifies a returning
-  // visitor.
-  const deviceKey = newDeviceKey()
+  /*
+   * Der Schlüssel, unter dem diese Karte wiedergefunden wird.
+   *
+   * Hat der Kunde der Wiedererkennung zugestimmt, schickt seine Seite den im Browser
+   * abgelegten Schlüssel mit — dann bekommt er beim erneuten Scannen *seine* Karte zurück
+   * statt einer zweiten leeren. Ohne Zustimmung wird er je Ausgabe neu gewürfelt und
+   * erkennt niemanden wieder; das war bis hierher der einzige Fall.
+   *
+   * Ein mitgeschickter Schlüssel wird auf Form und Länge geprüft, bevor er als Kennung
+   * gilt: wer ihn kennt, bekommt diese Karte, und ein geratener darf niemandem die Karte
+   * eines anderen öffnen.
+   */
+  const supplied = request.nextUrl.searchParams.get(DEVICE_PARAM)
+  const recognized = isValidDeviceKey(supplied)
+  const deviceKey = recognized ? supplied : newDeviceKey()
 
   // Minting is capped, and generously: every customer in a café sits behind the same WiFi
   // address, so a tight per-IP ceiling locks out real people on a busy afternoon. This is a
@@ -52,8 +72,13 @@ export async function GET(
     )
   }
 
-  const { serial, currentStamps } = await issuePassForDevice(resolved, deviceKey)
-  const design = await toHandoutDesign(resolved, currentStamps, serial)
+  const { serial, currentStamps } = await issuePassForDevice(
+    resolved,
+    deviceKey,
+    marketingConsent,
+    recognized,
+  )
+  const design = await toHandoutDesign(resolved, currentStamps, serial, marketingConsent)
   const builder = getPassBuilder()
 
   const response =
